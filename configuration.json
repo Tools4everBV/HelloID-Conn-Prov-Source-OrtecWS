@@ -54,10 +54,10 @@
     {
         "key": "HistoricalDays",
         "type": "input",
-        "defaultValue": "2",
+        "defaultValue": "0",
         "templateOptions": {
             "label": "Historical Days",
-            "description": "The number of days in the past from which to import shift data. The maximum allowed by the API is 2 days. Contact Ortec if a larger window is required.",
+            "description": "The number of days in the past from which to import shift data. The begin date is truncated to midnight, so 0 still includes all of today's shifts. Past shifts are not needed: the state file remembers the last worked day and where its period started, so 0 minimizes the payload. The maximum allowed by the API is 2 days.",
             "required": true
         }
     },
@@ -69,6 +69,86 @@
             "label": "Future Days",
             "description": "The number of days in the future for which to import shift data. The maximum allowed by the API is 7 days. Contact Ortec if a larger window is required.",
             "required": true
+        }
+    },
+    {
+        "key": "CachePath",
+        "type": "input",
+        "defaultValue": "C:\\HelloID\\OrtecCache",
+        "templateOptions": {
+            "label": "Cache Path",
+            "description": "Folder on the on-premises HelloID agent server where the contract state file (ortec-contract-state.json) is stored. This cache keeps contract start dates stable across imports so the rolling shift window does not mark every person as changed. The folder is created automatically if it does not exist. The HelloID agent service account requires read/write access. Leave empty to run without a cache: shifts are still combined into one contract per department and function, but the start and end date follow the first and last shift in the import window, so contracts change with every import. Without a cache the shrink guard is off, the departments import calls Ortec itself, and Historical Days is at least 1.",
+            "required": false
+        }
+    },
+    {
+        "key": "ResponseCacheHours",
+        "type": "input",
+        "defaultValue": "10",
+        "templateOptions": {
+            "label": "Response Cache Hours",
+            "description": "Maximum age in hours of the cached raw OrtecWS response (ortec-last-response.xml, written by the persons import) that the departments import may reuse instead of calling Ortec again. The persons and departments imports run concurrently, so the departments import may see the cache from the previous cycle. With imports running 3x per 24 hours (every ~8 hours), the default of 10 covers one full cycle plus runtime jitter, so the departments import never needs its own Ortec call. A department list that is at most one cycle old is harmless: department codes and names change rarely. Set to 0 to disable reuse and always call Ortec.",
+            "required": false
+        }
+    },
+    {
+        "key": "RequestTimeoutSeconds",
+        "type": "input",
+        "defaultValue": "300",
+        "templateOptions": {
+            "label": "Request Timeout (seconds)",
+            "description": "Maximum time to wait for a response from the OrtecWS API before the call is considered failed. Prevents a hanging request from blocking the import indefinitely.",
+            "required": false
+        }
+    },
+    {
+        "key": "MaxRetries",
+        "type": "input",
+        "defaultValue": "2",
+        "templateOptions": {
+            "label": "Max Retries",
+            "description": "Number of extra attempts for a failed OrtecWS call, with an exponential delay between attempts (2, 4, 8 seconds). Covers a single dropped connection or timeout without failing the whole import. Set to 0 to disable retries.",
+            "required": false
+        }
+    },
+    {
+        "key": "MaxShrinkPercentage",
+        "type": "input",
+        "defaultValue": "50",
+        "templateOptions": {
+            "label": "Max Shrink Percentage",
+            "description": "Safety guard for the persons import. When the number of exported persons drops more than this percentage compared to the previous successful import, the import is aborted instead of publishing a shrunken snapshot to HelloID. This prevents a partial OrtecWS response from closing contracts and disabling accounts across the board. The baseline is derived from the state cache, so it needs no storage of its own. The state cache is left untouched, so the next successful import continues normally. Raise the value for one import when a large drop is expected. Set to 0 to disable the guard.",
+            "required": false
+        }
+    },
+    {
+        "key": "RetentionDays",
+        "type": "input",
+        "defaultValue": "90",
+        "templateOptions": {
+            "label": "Cache Retention Days",
+            "description": "The number of days a contract group is kept in the state cache after its last shift disappeared from the import window. The departments import uses it to keep a department in its snapshot while nobody is rostered there. After this period the state entry is pruned.",
+            "required": false
+        }
+    },
+    {
+        "key": "MaxGapDays",
+        "type": "input",
+        "defaultValue": "7",
+        "templateOptions": {
+            "label": "Max Gap Days",
+            "description": "The number of days without a shift that still count as one uninterrupted period on a department and function. Within a period the contract stays active, also on days without a shift. A longer gap ends the period: the contract becomes inactive from the first import after the last shift (its start date moves to the next planned shift), or is removed when no next shift is planned in the import window. Only a gap whose next shift is already in the import window can be bridged, so the value is capped at Future Days. Lower values follow the roster more precisely but give more mutations; 0 makes every day without a shift end the period.",
+            "required": false
+        }
+    },
+    {
+        "key": "ContractKeyFields",
+        "type": "input",
+        "defaultValue": "dptCode,functionCode",
+        "templateOptions": {
+            "label": "Contract Key Fields",
+            "description": "Comma-separated attributes that make shifts one contract: dptCode (department), functionCode (function), dptCcrCode (cost centre), prntDptCode (parent department). Each brings its id and name along. Attributes outside the key are only filled when they have a single value within the contract, and left empty otherwise. Changing this setting gives every contract a new external id, so HelloID replaces all contracts once.",
+            "required": false
         }
     }
 ]
