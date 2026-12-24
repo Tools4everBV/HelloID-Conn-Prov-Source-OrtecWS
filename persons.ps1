@@ -221,7 +221,7 @@ try {
 
             # Create a contract for each shift and each position of the employee
             foreach ($shift in $employeeShifts) {
-                if($item.PosEmpId.Count -gt 0){
+                if($item.PosEmpId.Count -gt 0 -and -not ($item.PosEmpId.Count -eq 1 -and [string]::IsNullOrEmpty($item.PosEmpId))){
                     For ($i = 0; $i -lt $item.PosEmpId.Count; $i++) {
                         if ($item.PosEmpId.Count -gt 1 ) {
                             # if there are multiple titles, then PosEmpId is an array
@@ -254,37 +254,6 @@ try {
                         else {
                             # if there is only one title, then PosEmpId is not an array, but a string
                             $ShiftContract = @{
-                                externalId   = "$($shift.ShtId)_$($shift.SklShiftId)_$($shift.SklLvlShift)"
-                                dptId        = $shift.DptId
-                                dptCode      = $shift.DptCode
-                                dptName      = $shift.DptName
-                                prntDptId    = $shift.PrntDptId
-                                prntDptCode  = $shift.PrntDptCode
-                                dptCcrId     = $shift.DptCcrId
-                                dptCcrCode   = $shift.DptCcrCode
-                                dptCcrIdName = $shift.DptCcrName
-                                shtId        = $shift.ShtId
-                                shtName      = $shift.ShtName
-                                sklShift     = $shift.SklShift
-                                sklShiftId   = $shift.SklShiftId
-                                sklLvlShift  = $shift.SklLvlShift
-                                employment   = $item.EmpCon
-                                functionId   = $null
-                                functionCode = $null
-                                functionName = $null
-                                # Add the same fields as for shift. Otherwise, the HelloID mapping will fail
-                                # The value of both the 'startAt' and 'endAt' cannot be null. If empty, HelloID is unable
-                                # to determine the start/end date, resulting in the contract marked as 'active'
-                                startAt      = $shift.ShtFrom
-                                endAt        = $shift.ShtUntil
-                            }
-                        }
-                        $contracts.Add($ShiftContract)
-                    }
-                }
-                else {
-                    if($config.ExcludeShiftsWithoutFunction -ne $true){
-                        $ShiftContract = @{
                                 externalId   = "$($shift.ShtId)_$($item.PosEmpId)_$($shift.SklShiftId)_$($shift.SklLvlShift)"
                                 dptId        = $shift.DptId
                                 dptCode      = $shift.DptCode
@@ -303,6 +272,37 @@ try {
                                 functionId   = $item.PosEmpId
                                 functionCode = $item.PosEmpCode
                                 functionName = $item.PosEmpName
+                                # Add the same fields as for shift. Otherwise, the HelloID mapping will fail
+                                # The value of both the 'startAt' and 'endAt' cannot be null. If empty, HelloID is unable
+                                # to determine the start/end date, resulting in the contract marked as 'active'
+                                startAt      = $shift.ShtFrom
+                                endAt        = $shift.ShtUntil
+                            }
+                        }
+                        $contracts.Add($ShiftContract)
+                    }
+                }
+                else {
+                    if($config.ExcludeShiftsWithoutFunction -ne $true){
+                        $ShiftContract = @{
+                                externalId   = "$($shift.ShtId)_$($shift.SklShiftId)_$($shift.SklLvlShift)"
+                                dptId        = $shift.DptId
+                                dptCode      = $shift.DptCode
+                                dptName      = $shift.DptName
+                                prntDptId    = $shift.PrntDptId
+                                prntDptCode  = $shift.PrntDptCode
+                                dptCcrId     = $shift.DptCcrId
+                                dptCcrCode   = $shift.DptCcrCode
+                                dptCcrIdName = $shift.DptCcrName
+                                shtId        = $shift.ShtId
+                                shtName      = $shift.ShtName
+                                sklShift     = $shift.SklShift
+                                sklShiftId   = $shift.SklShiftId
+                                sklLvlShift  = $shift.SklLvlShift
+                                employment   = $item.EmpCon
+                                functionId   = $null
+                                functionCode = $null
+                                functionName = $null
                                 # Add the same fields as for shift. Otherwise, the HelloID mapping will fail
                                 # The value of both the 'startAt' and 'endAt' cannot be null. If empty, HelloID is unable
                                 # to determine the start/end date, resulting in the contract marked as 'active'
