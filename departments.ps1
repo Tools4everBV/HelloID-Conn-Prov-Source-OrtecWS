@@ -1,34 +1,12 @@
-########################################################################
+#####################################################
 # HelloID-Conn-Prov-Source-OrtecWS-Departments
 #
-# Version: 2.0.0 (shared response cache rework)
+# Version: 2.0.0
 #
-# The departments import needs the exact same HelloIDShiftExport payload
-# as the persons import. Instead of calling Ortec a second time per
-# import cycle, this script first tries the response cache written by
-# persons.ps1 ({CachePath}/ortec-last-response.xml). Only when the
-# cache is missing or older than ResponseCacheHours does it call Ortec
-# itself (and refresh the cache).
-#
-# The persons and departments imports run CONCURRENTLY (HelloID starts
-# them at the same time, order unknown), so this script may read the
-# cache from either the current or the previous cycle. Both are fine:
-# the cache file is swapped atomically (temp + rename), so a read never
-# sees a partial write, and a department list at most one cycle old is
-# harmless. With imports running 3x per 24 hours (every ~8 hours), the
-# default ResponseCacheHours of 10 covers one full cycle plus runtime
-# jitter, so this script normally never calls Ortec itself.
-#
-# Department stability: the import window only contains departments that
-# somebody is rostered in over the next few days, so a quiet department
-# would flip in and out of the HelloID snapshot. The contract state file
-# written by persons.ps1 records every department seen per contract
-# group, and this script merges those in for RetentionDays. The state is
-# read-only here.
-#
-# Without a CachePath the script always calls Ortec, writes nothing and
-# exports only the departments of the window (HistoricalDays at least 1).
-########################################################################
+# Exports the departments of the shifts in the import window. With the
+# cache on it reuses the departments the persons import saved, instead of
+# calling Ortec again. See the README for the cache.
+#####################################################
 
 # Initialize default values
 $config = $configuration | ConvertFrom-Json
@@ -69,6 +47,28 @@ function Resolve-OrtecWSError {
             $httpErrorObj.FriendlyMessage = "Error: [$($httpErrorObj.ErrorDetails)] [$($_.Exception.Message)]"
         }
         Write-Output $httpErrorObj
+    }
+}
+
+function ConvertTo-XmlDocument {
+    # Not a [xml] cast: its error message repeats the whole document,
+    # personal data included.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $Content
+    )
+    process {
+        $document = [System.Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        try {
+            $document.LoadXml($Content)
+        }
+        catch {
+            throw "The OrtecWS response is not valid XML. Response length: [$($Content.Length)] characters."
+        }
+        Write-Output $document -NoEnumerate
     }
 }
 
@@ -133,24 +133,20 @@ function Invoke-OrtecWSRestMethod {
                 }
             }
 
-            $response = [xml]$responseXml.content
+            $response = ConvertTo-XmlDocument -Content $responseXml.content
             $result = $response.Envelope.Body.SendMessageResponse.SendMessageResult
 
             # Anything other than a populated employee list is treated as
             # a failure, so an unusable response never empties the
             # department list in HelloID.
             if ([string]::IsNullOrWhiteSpace($result)) {
-                $preview = [string]$responseXml.content
-                if ($preview.Length -gt 500) { $preview = $preview.Substring(0, 500) + '...' }
-                throw "The OrtecWS response did not contain a SendMessageResult. Response: [$preview]"
+                throw "The OrtecWS response did not contain a SendMessageResult. Response length: [$($responseXml.content.Length)] characters."
             }
             if ($result -eq '<?xml version="1.0"?><PSK>The PSK is not correct</PSK>') {
                 throw 'The PSK is not correct.'
             }
             if ($result -notlike '*<employees><employee>*') {
-                $preview = [string]$result
-                if ($preview.Length -gt 500) { $preview = $preview.Substring(0, 500) + '...' }
-                throw "The OrtecWS response did not contain any employees. Response: [$preview]"
+                throw "The OrtecWS response did not contain any employees. Response length: [$($responseXml.content.Length)] characters."
             }
 
             Write-Output $result
@@ -161,12 +157,12 @@ function Invoke-OrtecWSRestMethod {
     }
 }
 
-function Get-StateDepartments {
-    # Departments recently seen, read from the contract state written by
-    # the persons import. Without this a department disappears from the
-    # HelloID snapshot the moment nobody works there inside the import
-    # window, and comes back the next time somebody does. The state is
-    # only read here; the persons import owns it.
+function Save-CacheFile {
+    # Writes a cache file atomically (temp file + rename), so a crashed
+    # run never leaves a half-written file behind. The persons and
+    # departments imports share the folder and run at the same time: a
+    # replace can hit a sharing violation, so it is retried, and each
+    # script has its own temp file.
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -174,44 +170,118 @@ function Get-StateDepartments {
         $Path,
 
         [Parameter(Mandatory)]
-        [int]
-        $MaxAgeDays,
-
-        [Parameter(Mandatory)]
-        [datetime]
-        $Today
+        [string]
+        $Content
     )
     process {
-        $departments = @{}
-
-        if ($MaxAgeDays -gt 0 -and (Test-Path -Path $Path)) {
+        $tempPath = "$Path.departments.tmp"
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
-                $json = Get-Content -Path $Path -Raw -Encoding UTF8
-                if (-not [string]::IsNullOrWhiteSpace($json)) {
-                    $parsed = $json | ConvertFrom-Json
-                    $cutoff = $Today.AddDays(-$MaxAgeDays).ToString('yyyy-MM-dd')
+                $Content | Set-Content -Path $tempPath -Encoding UTF8 -ErrorAction Stop
+                Move-Item -Path $tempPath -Destination $Path -Force -ErrorAction Stop
+                return
+            }
+            catch {
+                if ($attempt -eq $maxAttempts) {
+                    throw
+                }
+                Start-Sleep -Milliseconds (250 * $attempt)
+            }
+        }
+    }
+}
 
-                    foreach ($property in $parsed.PSObject.Properties) {
-                        $entry = $property.Value
-                        if ([string]::IsNullOrWhiteSpace($entry.dptCode)) { continue }
-                        if ([string]::IsNullOrWhiteSpace($entry.lastSeen) -or $entry.lastSeen -lt $cutoff) { continue }
-
-                        $key = [string]$entry.dptCode
-                        if (-not $departments.ContainsKey($key)) {
-                            $departments[$key] = [PSCustomObject]@{
-                                DptCode = $entry.dptCode
-                                DptName = $entry.dptName
-                            }
-                        }
-                    }
+function Get-DepartmentCache {
+    # Reads ortec-departments.json, written by both imports: the code,
+    # name and last-seen date of every department, and when Ortec was last
+    # called. An unreadable file counts as empty.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $Path
+    )
+    process {
+        $cache = [PSCustomObject]@{ FetchedAt = $null; Departments = @{} }
+        if (Test-Path -Path $Path) {
+            try {
+                $parsed = Get-Content -Path $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+                foreach ($department in $parsed.departments) {
+                    $cache.Departments[[string]$department.code] = @{ name = $department.name; lastSeen = [string]$department.lastSeen }
+                }
+                # PowerShell 7 converts ISO 8601 strings to [datetime],
+                # Windows PowerShell 5.1 keeps them as strings.
+                if ($parsed.fetchedAt -is [datetime]) {
+                    $cache.FetchedAt = $parsed.fetchedAt.ToUniversalTime()
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($parsed.fetchedAt)) {
+                    $cache.FetchedAt = [datetime]::Parse([string]$parsed.fetchedAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
                 }
             }
             catch {
-                Write-Warning "Could not read the contract state from [$Path]: $($_.Exception.Message). Only the departments in this import window are exported."
+                Write-Warning "Could not read the department cache from [$Path]: $($_.Exception.Message). Only the departments in this import window are known."
+                $cache = [PSCustomObject]@{ FetchedAt = $null; Departments = @{} }
             }
         }
+        Write-Output $cache
+    }
+}
 
-        Write-Output $departments
+function Update-DepartmentList {
+    # Adds the departments of this import window to the known ones and
+    # drops those not seen for RetentionDays. When one code has several
+    # names, the first in alphabetical order is used.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [hashtable]
+        $Departments,
+
+        [Parameter()]
+        [AllowNull()]
+        [object[]]
+        $Shifts,
+
+        [Parameter(Mandatory)]
+        [datetime]
+        $Today,
+
+        [Parameter(Mandatory)]
+        [int]
+        $RetentionDays
+    )
+    process {
+        $todayString = $Today.ToString('yyyy-MM-dd')
+        $window = $Shifts | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DptCode) } | Sort-Object -Property DptCode, DptName -Unique
+        foreach ($group in ($window | Group-Object -Property DptCode)) {
+            $Departments[$group.Name] = @{ name = $group.Group[0].DptName; lastSeen = $todayString }
+        }
+
+        $cutoff = $Today.AddDays(-$RetentionDays).ToString('yyyy-MM-dd')
+        foreach ($code in @($Departments.Keys)) {
+            if ($Departments[$code].lastSeen -lt $cutoff) {
+                $Departments.Remove($code)
+            }
+        }
+    }
+}
+
+function ConvertTo-DepartmentCacheJson {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [hashtable]
+        $Departments
+    )
+    process {
+        $content = [ordered]@{
+            fetchedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            departments = @($Departments.Keys | Sort-Object | ForEach-Object {
+                    [ordered]@{ code = $_; name = $Departments[$_].name; lastSeen = $Departments[$_].lastSeen }
+                })
+        }
+        Write-Output ($content | ConvertTo-Json -Depth 5)
     }
 }
 
@@ -246,97 +316,53 @@ function Get-ConfigNumber {
     }
 }
 
-function Get-CachedOrtecResponse {
-    # Returns the cached raw response XML written by persons.ps1, or
-    # $null when the cache is missing, unreadable, or older than
-    # MaxAgeHours. Any cache problem falls back to a live call.
-    #
-    # The payload lives in its own XML file; the metadata file next to it
-    # carries the timestamp and is written last, so metadata is never
-    # newer than the payload it describes.
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)]
-        [string]
-        $Path,
-
-        [Parameter(Mandatory)]
-        [string]
-        $MetaPath,
-
-        [Parameter(Mandatory)]
-        [double]
-        $MaxAgeHours
-    )
-    process {
-        $result = $null
-        if ($MaxAgeHours -gt 0 -and (Test-Path -Path $Path) -and (Test-Path -Path $MetaPath)) {
-            try {
-                $meta = Get-Content -Path $MetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                # PowerShell 7 ConvertFrom-Json auto-converts full ISO 8601
-                # strings to [datetime]; Windows PowerShell 5.1 keeps them
-                # as strings. Handle both.
-                if ($meta.fetchedAt -is [datetime]) {
-                    $fetchedAt = $meta.fetchedAt.ToUniversalTime()
-                }
-                else {
-                    $fetchedAt = [datetime]::Parse([string]$meta.fetchedAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
-                }
-                $ageHours = ((Get-Date).ToUniversalTime() - $fetchedAt).TotalHours
-                if ($ageHours -le $MaxAgeHours) {
-                    $xml = Get-Content -Path $Path -Raw -Encoding UTF8
-                    if (-not [string]::IsNullOrWhiteSpace($xml)) {
-                        Write-Information "Using cached OrtecWS response from [$($meta.fetchedAt)] ($([math]::Round($ageHours, 1)) hours old)"
-                        $result = $xml
-                    }
-                }
-            }
-            catch {
-                Write-Warning "Could not read response cache from [$Path]: $($_.Exception.Message). Falling back to a live request."
-            }
-        }
-        Write-Output $result
-    }
-}
 #endregion
 
 try {
     # Resolve cache configuration
     $actionMessage = "resolving cache configuration"
 
-    # Without a CachePath every import calls Ortec itself and exports only
-    # the departments of this window.
-    $useCache = -not [string]::IsNullOrWhiteSpace($config.CachePath)
+    # Without the cache every import calls Ortec itself and exports only the
+    # departments of this window.
+    $useCache = $config.UseCache -eq $true
+    if ($useCache -and [string]::IsNullOrWhiteSpace($config.CachePath)) {
+        throw "Configuration field 'CachePath' is required when 'UseCache' is on."
+    }
 
     if ($useCache) {
         if (-not (Test-Path -Path $config.CachePath)) {
             $null = New-Item -Path $config.CachePath -ItemType Directory -Force
         }
-        $statePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-contract-state.json'
-        $responseCachePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-last-response.xml'
-        $responseMetaPath = Join-Path -Path $config.CachePath -ChildPath 'ortec-last-response.meta.json'
+        $departmentCachePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-departments.json'
     }
 
     $responseCacheHours = [double](Get-ConfigNumber -Value $config.ResponseCacheHours -Name 'ResponseCacheHours' -Default 10)
-    $historicalDays = [int](Get-ConfigNumber -Value $config.HistoricalDays -Name 'HistoricalDays' -Default 0)
+    $historicalDays = [int](Get-ConfigNumber -Value $config.HistoricalDays -Name 'HistoricalDays' -Default 2)
     $futureDays = [int](Get-ConfigNumber -Value $config.FutureDays -Name 'FutureDays' -Default 7)
     $requestTimeoutSeconds = [int](Get-ConfigNumber -Value $config.RequestTimeoutSeconds -Name 'RequestTimeoutSeconds' -Default 300)
     $maxRetries = [int](Get-ConfigNumber -Value $config.MaxRetries -Name 'MaxRetries' -Default 2)
     $retentionDays = [int](Get-ConfigNumber -Value $config.RetentionDays -Name 'RetentionDays' -Default 90)
 
-    if (-not $useCache -and $historicalDays -lt 1) {
-        # Same window as the stateless persons import.
-        Write-Warning "'HistoricalDays' must be at least 1 without a 'CachePath', but is [$historicalDays]. Using 1."
-        $historicalDays = 1
+    if (-not $useCache -and $historicalDays -lt 2) {
+        # Same window as the persons import.
+        Write-Warning "'HistoricalDays' must be at least 2 when 'UseCache' is off, but is [$historicalDays]. Using 2."
+        $historicalDays = 2
     }
 
-    # Try the response cache written by persons.ps1 first
-    $actionMessage = "reading cached OrtecWS response"
+    # Reuse what the persons import saved, unless it is too old
+    $actionMessage = "reading department cache"
 
-    $rawResponse = if ($useCache) { Get-CachedOrtecResponse -Path $responseCachePath -MetaPath $responseMetaPath -MaxAgeHours $responseCacheHours } else { $null }
+    $today = (Get-Date).Date
+    $cache = if ($useCache) { Get-DepartmentCache -Path $departmentCachePath } else { [PSCustomObject]@{ FetchedAt = $null; Departments = @{} } }
+    $departmentsByCode = $cache.Departments
+    $shifts = @()
 
-    if ($null -eq $rawResponse) {
-        # Cache miss: call Ortec directly and refresh the cache
+    $cacheIsFresh = $responseCacheHours -gt 0 -and $null -ne $cache.FetchedAt -and ((Get-Date).ToUniversalTime() - $cache.FetchedAt).TotalHours -le $responseCacheHours
+
+    if ($cacheIsFresh) {
+        Write-Information "Using the departments saved at [$($cache.FetchedAt.ToString('yyyy-MM-ddTHH:mm:ssZ'))]"
+    }
+    else {
         $actionMessage = "building SOAP request for HelloIDShiftExport"
 
         $xmlRequest = @"
@@ -390,75 +416,43 @@ try {
 
         $rawResponse = Invoke-OrtecWSRestMethod @splatParams
 
-        # Refresh the cache; failures here must not fail the import
-        $actionMessage = "caching raw OrtecWS response"
+        $response = ConvertTo-XmlDocument -Content $rawResponse
 
-        if ($useCache) {
-            try {
-                # Payload first, metadata second - see Get-CachedOrtecResponse.
-                $tempResponsePath = "$responseCachePath.tmp"
-                ([string]$rawResponse) | Set-Content -Path $tempResponsePath -Encoding UTF8
-                Move-Item -Path $tempResponsePath -Destination $responseCachePath -Force
+        # A window without any shifts yields an empty <shifts/> element;
+        # without the null filter that gives one empty department.
+        $actionMessage = "extracting departments from shift data"
 
-                $meta = [ordered]@{
-                    fetchedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-                }
-                $tempMetaPath = "$responseMetaPath.tmp"
-                ($meta | ConvertTo-Json -Depth 3) | Set-Content -Path $tempMetaPath -Encoding UTF8
-                Move-Item -Path $tempMetaPath -Destination $responseMetaPath -Force
-            }
-            catch {
-                Write-Warning "Could not write response cache to [$responseCachePath]: $($_.Exception.Message)"
+        $shifts = @($response.XML.shifts.shift) | Where-Object { $null -ne $_ } | ForEach-Object {
+            [PSCustomObject]@{
+                DptCode = $_.dptCode
+                DptName = $_.dptName
             }
         }
+        Write-Information "Retrieved [$(@($shifts).Count)] shifts"
     }
 
-    [xml]$response = $rawResponse
+    $actionMessage = "merging departments with the cache"
 
-    # Extract departments from the response
-    $actionMessage = "extracting departments from shift data"
+    Update-DepartmentList -Departments $departmentsByCode -Shifts $shifts -Today $today -RetentionDays $retentionDays
 
-    # A window without any shifts yields an empty <shifts/> element;
-    # without the null filter that exports one empty department.
-    $departments = @($response.XML.shifts.shift) | Where-Object { $null -ne $_ } | ForEach-Object {
-        [PSCustomObject]@{
-            DptCode = $_.dptCode
-            DptName = $_.dptName
+    # Failures here must not fail the import
+    if ($useCache -and -not $cacheIsFresh -and $dryRun -ne $true) {
+        try {
+            Save-CacheFile -Path $departmentCachePath -Content (ConvertTo-DepartmentCacheJson -Departments $departmentsByCode)
+        }
+        catch {
+            Write-Warning "Could not write the department cache to [$departmentCachePath]: $($_.Exception.Message)"
         }
     }
-
-    Write-Information "Retrieved [$($departments.Count)] departments"
-
-    # Merge with the departments recorded in the contract state, so a
-    # quiet department does not flip in and out of the snapshot. Keyed on
-    # DptCode, the ExternalId exported below and on the contracts; the
-    # current window wins, since its names are the freshest.
-    $actionMessage = "merging departments with the contract state"
-
-    $departmentsByKey = if ($useCache) { Get-StateDepartments -Path $statePath -MaxAgeDays $retentionDays -Today (Get-Date).Date } else { @{} }
-    $windowKeys = @{}
-
-    foreach ($dept in $departments) {
-        $key = [string]$dept.DptCode
-        $windowKeys[$key] = $true
-        $departmentsByKey[$key] = $dept
-    }
-
-    $stateOnlyCount = $departmentsByKey.Count - $windowKeys.Count
-    if ($stateOnlyCount -gt 0) {
-        Write-Information "Kept [$stateOnlyCount] department(s) that have no shifts in this window but were seen within [$retentionDays] days"
-    }
-
-    $uniqueDepartments = $departmentsByKey.Values | Sort-Object DptCode
 
     # Export unique departments to HelloID
     $actionMessage = "exporting unique departments to HelloID"
     $exportedDepartments = 0
 
-    foreach ($dept in $uniqueDepartments) {
+    foreach ($code in ($departmentsByCode.Keys | Sort-Object)) {
         $department = [PSCustomObject]@{
-            ExternalId        = $dept.DptCode
-            DisplayName       = $dept.DptName
+            ExternalId        = $code
+            DisplayName       = $departmentsByCode[$code].name
             ManagerExternalId = ""  # Not available in OrtecWS response
             ParentExternalId  = ""  # Not available in OrtecWS response
         }
@@ -476,11 +470,11 @@ catch {
         $($ex.Exception.GetType().FullName -eq 'System.Net.WebException')) {
         $errorObj = Resolve-OrtecWSError -ErrorObject $ex
 
-        $auditMessage = "Error $($actionMessage). Error: $($errorObj.FriendlyMessage)"
+        $auditMessage = "Failed to import departments while $($actionMessage). Error: $($errorObj.FriendlyMessage)"
         $warningMessage = "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($errorObj.ErrorDetails)"
     }
     else {
-        $auditMessage = "Error $($actionMessage). Error: $($ex.Exception.Message)"
+        $auditMessage = "Failed to import departments while $($actionMessage). Error: $($ex.Exception.Message)"
         $warningMessage = "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($ex.Exception.Message)"
     }
 

@@ -1,75 +1,12 @@
-########################################################################
+#################################################
 # HelloID-Conn-Prov-Source-OrtecWS-Persons
 #
-# Version: 2.0.0 (stable-contract rework)
+# Version: 2.0.0
 #
-# Rework goals:
-# - Ortec is an ADDITIVE source on top of an HR master system. The person
-#   object is kept minimal (correlation + name only); contact/function
-#   fields are owned by HR and are not exported here.
-# - Contracts are aggregated per employee and ContractKeyFields (default
-#   department and function) instead of one contract per shift. Business
-#   rules evaluate department and function, not individual shifts.
-# - A local state file (disk cache) gives the output hysteresis: emitted
-#   values only change when the schedule materially changes, never
-#   because the rolling import window slid one day. This keeps the
-#   HelloID snapshot stable and avoids 100% person mutations per import.
-#
-# State model per contract group:
-#   lastWorked   = last shift day on or before an import
-#   periodStart  = first shift day of the period lastWorked belongs to;
-#                  a period is a run of shift days with gaps of at most
-#                  MaxGapDays
-#   lastShiftEnd = max shift end seen so far (informational)
-#   lastSeen     = last import date the group had shifts in the window
-#
-# Emission rules (endAt is always empty: HelloID reads a contract without
-# an end date as active from startAt on):
-#   shift today, or a gap <= MaxGapDays to the next planned shift
-#     -> emit, startAt = start of the current period
-#   no shift today, gap too long, next shift in the window
-#     -> emit, startAt = that next shift: inactive until then, and only a
-#        startAt change for HelloID instead of a departure and a return
-#   no shift in the window -> contract omitted (single real change)
-#
-# Extra config fields (add to connector configuration):
-#   CachePath             - folder on the on-prem agent for the state file.
-#                           Empty: no state and no response cache. Shifts
-#                           are still aggregated per ContractKeyFields, but
-#                           startAt/endAt are the first/last shift day in
-#                           the window, so they slide with it, and the
-#                           shrink guard is off. HistoricalDays is then at
-#                           least 1.
-#   RetentionDays         - days to keep state for groups without shifts
-#                           (default 90; the departments import reads it)
-#   MaxGapDays            - days without a shift that still count as one
-#                           period (default 7, at most FutureDays: only a
-#                           gap whose next shift is in the window can be
-#                           bridged)
-#   ContractKeyFields     - attributes that make shifts one contract:
-#                           dptCode, functionCode, dptCcrCode, prntDptCode
-#                           (default dptCode,functionCode). Other fields
-#                           are filled only when unambiguous. Changing it
-#                           replaces every contract once.
-#   RequestTimeoutSeconds - timeout for the OrtecWS call (default 300)
-#   MaxRetries            - retries on a transient OrtecWS failure
-#                           (default 2)
-#   MaxShrinkPercentage   - abort the import when the number of exported
-#                           persons drops more than this percentage
-#                           compared to the previous successful import
-#                           (default 50, 0 disables the guard). The
-#                           baseline is derived from the state file, so
-#                           it needs no storage of its own.
-#
-# Fail-safe behaviour:
-#   An unusable OrtecWS response (SOAP fault, empty employee list) must
-#   never be published as an empty snapshot: HelloID would read that as
-#   everybody having left. Such a response throws, and so does an export
-#   that shrinks beyond MaxShrinkPercentage. In both cases the state file
-#   and the response cache are left untouched, so the next successful
-#   import continues where the last one stopped. A Preview ($dryRun)
-#   reads the state but writes neither file.
-########################################################################
+# Combines the shifts of an employee into one contract per department and
+# function (ContractKeyFields). See the README for the contract rules, the
+# cache and the fail-safe behaviour.
+#################################################
 
 # Initialize default values
 $config = $configuration | ConvertFrom-Json
@@ -110,6 +47,28 @@ function Resolve-OrtecWSError {
             $httpErrorObj.FriendlyMessage = "Error: [$($httpErrorObj.ErrorDetails)] [$($_.Exception.Message)]"
         }
         Write-Output $httpErrorObj
+    }
+}
+
+function ConvertTo-XmlDocument {
+    # Not a [xml] cast: its error message repeats the whole document,
+    # personal data included.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $Content
+    )
+    process {
+        $document = [System.Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        try {
+            $document.LoadXml($Content)
+        }
+        catch {
+            throw "The OrtecWS response is not valid XML. Response length: [$($Content.Length)] characters."
+        }
+        Write-Output $document -NoEnumerate
     }
 }
 
@@ -175,24 +134,20 @@ function Invoke-OrtecWSRestMethod {
                 }
             }
 
-            $response = [xml]$responseXml.content
+            $response = ConvertTo-XmlDocument -Content $responseXml.content
             $result = $response.Envelope.Body.SendMessageResponse.SendMessageResult
 
             # Anything other than a populated employee list is treated as
             # a failure. Returning nothing here would let the caller
             # publish an empty snapshot to HelloID.
             if ([string]::IsNullOrWhiteSpace($result)) {
-                $preview = [string]$responseXml.content
-                if ($preview.Length -gt 500) { $preview = $preview.Substring(0, 500) + '...' }
-                throw "The OrtecWS response did not contain a SendMessageResult. Response: [$preview]"
+                throw "The OrtecWS response did not contain a SendMessageResult. Response length: [$($responseXml.content.Length)] characters."
             }
             if ($result -eq '<?xml version="1.0"?><PSK>The PSK is not correct</PSK>') {
                 throw 'The PSK is not correct.'
             }
             if ($result -notlike '*<employees><employee>*') {
-                $preview = [string]$result
-                if ($preview.Length -gt 500) { $preview = $preview.Substring(0, 500) + '...' }
-                throw "The OrtecWS response did not contain any employees. Publishing this as an empty snapshot would remove every person from HelloID. Response: [$preview]"
+                throw "The OrtecWS response did not contain any employees. Publishing this as an empty snapshot would remove every person from HelloID. Response length: [$($responseXml.content.Length)] characters."
             }
 
             Write-Output $result
@@ -218,11 +173,6 @@ function Get-ContractState {
             $json = Get-Content -Path $Path -Raw -Encoding UTF8 -ErrorAction Stop
             if (-not [string]::IsNullOrWhiteSpace($json)) {
                 $parsed = $json | ConvertFrom-Json
-                # Every field is copied as-is: besides the dates, an entry
-                # carries the contract's descriptor fields so it can be
-                # emitted while the group has no shifts in the window. A
-                # state file written by an older version simply has fewer
-                # fields.
                 foreach ($property in $parsed.PSObject.Properties) {
                     $entry = @{}
                     foreach ($field in $property.Value.PSObject.Properties) {
@@ -237,10 +187,9 @@ function Get-ContractState {
 }
 
 function Save-ContractState {
-    # Writes the state file atomically (temp file + rename) so a crashed
-    # run never leaves a half-written state behind. Losing the state file
-    # would re-freeze every start date on the next import, so the replace
-    # is retried and the previous version is kept as a .bak.
+    # Losing the state file would restart every period on the next import,
+    # so the previous version is kept as a .bak. Only the fields the next
+    # import needs are written: no names.
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -255,24 +204,42 @@ function Save-ContractState {
         $ordered = [ordered]@{}
         foreach ($key in ($State.Keys | Sort-Object)) {
             $entry = [ordered]@{}
-            foreach ($field in ($State[$key].Keys | Sort-Object)) {
+            foreach ($field in 'employmentSeen', 'lastSeen', 'lastWorked', 'periodStart') {
                 $entry[$field] = $State[$key][$field]
             }
             $ordered[$key] = $entry
         }
-        $tempPath = "$Path.tmp"
-        ($ordered | ConvertTo-Json -Depth 5) | Set-Content -Path $tempPath -Encoding UTF8
 
         if (Test-Path -Path $Path) {
             Copy-Item -Path $Path -Destination "$Path.bak" -Force -ErrorAction SilentlyContinue
         }
+        Save-CacheFile -Path $Path -Content ($ordered | ConvertTo-Json -Depth 5)
+    }
+}
 
-        # The departments import reads from the same folder, so a replace
-        # can hit a sharing violation on Windows.
+function Save-CacheFile {
+    # Writes a cache file atomically (temp file + rename), so a crashed
+    # run never leaves a half-written file behind. The persons and
+    # departments imports share the folder and run at the same time: a
+    # replace can hit a sharing violation, so it is retried, and each
+    # script has its own temp file.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $Path,
+
+        [Parameter(Mandatory)]
+        [string]
+        $Content
+    )
+    process {
+        $tempPath = "$Path.persons.tmp"
         $maxAttempts = 3
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
-                Move-Item -Path $tempPath -Destination $Path -Force
+                $Content | Set-Content -Path $tempPath -Encoding UTF8 -ErrorAction Stop
+                Move-Item -Path $tempPath -Destination $Path -Force -ErrorAction Stop
                 return
             }
             catch {
@@ -282,6 +249,99 @@ function Save-ContractState {
                 Start-Sleep -Milliseconds (250 * $attempt)
             }
         }
+    }
+}
+
+function Get-DepartmentCache {
+    # Reads ortec-departments.json, written by both imports: the code,
+    # name and last-seen date of every department, and when Ortec was last
+    # called. An unreadable file counts as empty.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]
+        $Path
+    )
+    process {
+        $cache = [PSCustomObject]@{ FetchedAt = $null; Departments = @{} }
+        if (Test-Path -Path $Path) {
+            try {
+                $parsed = Get-Content -Path $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+                foreach ($department in $parsed.departments) {
+                    $cache.Departments[[string]$department.code] = @{ name = $department.name; lastSeen = [string]$department.lastSeen }
+                }
+                # PowerShell 7 converts ISO 8601 strings to [datetime],
+                # Windows PowerShell 5.1 keeps them as strings.
+                if ($parsed.fetchedAt -is [datetime]) {
+                    $cache.FetchedAt = $parsed.fetchedAt.ToUniversalTime()
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($parsed.fetchedAt)) {
+                    $cache.FetchedAt = [datetime]::Parse([string]$parsed.fetchedAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+                }
+            }
+            catch {
+                Write-Warning "Could not read the department cache from [$Path]: $($_.Exception.Message). Only the departments in this import window are known."
+                $cache = [PSCustomObject]@{ FetchedAt = $null; Departments = @{} }
+            }
+        }
+        Write-Output $cache
+    }
+}
+
+function Update-DepartmentList {
+    # Adds the departments of this import window to the known ones and
+    # drops those not seen for RetentionDays. When one code has several
+    # names, the first in alphabetical order is used.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [hashtable]
+        $Departments,
+
+        [Parameter()]
+        [AllowNull()]
+        [object[]]
+        $Shifts,
+
+        [Parameter(Mandatory)]
+        [datetime]
+        $Today,
+
+        [Parameter(Mandatory)]
+        [int]
+        $RetentionDays
+    )
+    process {
+        $todayString = $Today.ToString('yyyy-MM-dd')
+        $window = $Shifts | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DptCode) } | Sort-Object -Property DptCode, DptName -Unique
+        foreach ($group in ($window | Group-Object -Property DptCode)) {
+            $Departments[$group.Name] = @{ name = $group.Group[0].DptName; lastSeen = $todayString }
+        }
+
+        $cutoff = $Today.AddDays(-$RetentionDays).ToString('yyyy-MM-dd')
+        foreach ($code in @($Departments.Keys)) {
+            if ($Departments[$code].lastSeen -lt $cutoff) {
+                $Departments.Remove($code)
+            }
+        }
+    }
+}
+
+function ConvertTo-DepartmentCacheJson {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [hashtable]
+        $Departments
+    )
+    process {
+        $content = [ordered]@{
+            fetchedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            departments = @($Departments.Keys | Sort-Object | ForEach-Object {
+                    [ordered]@{ code = $_; name = $Departments[$_].name; lastSeen = $Departments[$_].lastSeen }
+                })
+        }
+        Write-Output ($content | ConvertTo-Json -Depth 5)
     }
 }
 
@@ -361,17 +421,6 @@ function Update-EmploymentUnion {
             else {
                 foreach ($field in $Entry.employmentSeen.PSObject.Properties) {
                     $seen[$field.Name] = [string]$field.Value
-                }
-            }
-        }
-        elseif (-not [string]::IsNullOrWhiteSpace($Entry.employment)) {
-            # State written before this version only has the joined
-            # string. Seeding it from the entry's own last-seen date
-            # keeps the exported value identical across the upgrade.
-            $seeded = if ([string]::IsNullOrWhiteSpace($Entry.lastSeen)) { $Today } else { [string]$Entry.lastSeen }
-            foreach ($member in ($Entry.employment -split ',')) {
-                if (-not [string]::IsNullOrWhiteSpace($member)) {
-                    $seen[$member.Trim()] = $seeded
                 }
             }
         }
@@ -567,24 +616,36 @@ function Resolve-ContractTimeline {
     }
 }
 
-function ConvertTo-DateOnlyString {
-    # Normalizes an Ortec timestamp to a date-only value. Shift times are
-    # irrelevant for department/function membership and only add churn.
+function Get-ShiftDay {
+    # The calendar days (yyyy-MM-dd) a shift touches. Shift times are
+    # irrelevant for department/function membership, but a night shift
+    # counts for both days. One that ends at 00:00 does not count for the
+    # new day.
     [CmdletBinding()]
     param (
         [Parameter()]
         [string]
-        $Value
+        $From,
+
+        [Parameter()]
+        [string]
+        $Until
     )
     process {
-        if ([string]::IsNullOrWhiteSpace($Value)) {
-            Write-Output $null
-        }
-        else {
-            # Invariant culture: the agent's regional settings must not
-            # change how an Ortec timestamp is read.
-            $parsed = [datetime]::Parse($Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-            Write-Output ($parsed.ToString('yyyy-MM-dd'))
+        if ([string]::IsNullOrWhiteSpace($From)) { return }
+
+        # Invariant culture: the agent's regional settings must not change
+        # how an Ortec timestamp is read.
+        $culture = [System.Globalization.CultureInfo]::InvariantCulture
+        $style = [System.Globalization.DateTimeStyles]::RoundtripKind
+        $day = [datetime]::Parse($From, $culture, $style).Date
+        Write-Output $day.ToString('yyyy-MM-dd')
+
+        if ([string]::IsNullOrWhiteSpace($Until)) { return }
+        $lastDay = [datetime]::Parse($Until, $culture, $style).AddTicks(-1).Date
+        while ($day -lt $lastDay) {
+            $day = $day.AddDays(1)
+            Write-Output $day.ToString('yyyy-MM-dd')
         }
     }
 }
@@ -594,38 +655,39 @@ try {
     # Resolve cache configuration
     $actionMessage = "resolving cache configuration"
 
-    # Without a CachePath the import runs stateless: contracts are still
-    # aggregated, but their dates follow the import window.
-    $useCache = -not [string]::IsNullOrWhiteSpace($config.CachePath)
+    # Without the cache contracts are still aggregated, but the import
+    # window is all there is.
+    $useCache = $config.UseCache -eq $true
+    if ($useCache -and [string]::IsNullOrWhiteSpace($config.CachePath)) {
+        throw "Configuration field 'CachePath' is required when 'UseCache' is on."
+    }
 
     if ($useCache) {
         if (-not (Test-Path -Path $config.CachePath)) {
             $null = New-Item -Path $config.CachePath -ItemType Directory -Force
         }
         $statePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-contract-state.json'
-        # The raw response is cached as XML next to a small metadata file:
-        # keeping the payload out of a JSON envelope avoids escaping the
-        # whole document on every import.
-        $responseCachePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-last-response.xml'
-        $responseMetaPath = Join-Path -Path $config.CachePath -ChildPath 'ortec-last-response.meta.json'
-    }
-    else {
-        Write-Information "No 'CachePath' configured: contracts are aggregated without state, startAt and endAt follow the first and last shift in the import window"
+        $departmentCachePath = Join-Path -Path $config.CachePath -ChildPath 'ortec-departments.json'
     }
 
     $retentionDays = [int](Get-ConfigNumber -Value $config.RetentionDays -Name 'RetentionDays' -Default 90)
-    $historicalDays = [int](Get-ConfigNumber -Value $config.HistoricalDays -Name 'HistoricalDays' -Default 0)
+    $historicalDays = [int](Get-ConfigNumber -Value $config.HistoricalDays -Name 'HistoricalDays' -Default 2)
     $futureDays = [int](Get-ConfigNumber -Value $config.FutureDays -Name 'FutureDays' -Default 7)
     $requestTimeoutSeconds = [int](Get-ConfigNumber -Value $config.RequestTimeoutSeconds -Name 'RequestTimeoutSeconds' -Default 300)
     $maxRetries = [int](Get-ConfigNumber -Value $config.MaxRetries -Name 'MaxRetries' -Default 2)
     $maxShrinkPercentage = [double](Get-ConfigNumber -Value $config.MaxShrinkPercentage -Name 'MaxShrinkPercentage' -Default 50)
     $maxGapDays = [int](Get-ConfigNumber -Value $config.MaxGapDays -Name 'MaxGapDays' -Default 7)
 
-    if (-not $useCache -and $historicalDays -lt 1) {
-        # Without state the window is all there is: yesterday's shifts keep
-        # a contract that ran through the night or paused for a day.
-        Write-Warning "'HistoricalDays' must be at least 1 without a 'CachePath', but is [$historicalDays]. Using 1."
-        $historicalDays = 1
+    if (-not $useCache -and $historicalDays -lt 2) {
+        # Without state the window is all there is: Friday's shift has to
+        # be in it on Sunday to bridge a normal weekend.
+        Write-Warning "'HistoricalDays' must be at least 2 when 'UseCache' is off, but is [$historicalDays]. Using 2."
+        $historicalDays = 2
+    }
+    elseif ($historicalDays -lt 1) {
+        # Ortec selects shifts on their start, so a night shift that
+        # started yesterday is missing from a window that starts today.
+        Write-Warning "'HistoricalDays' is 0: a night shift is not returned by Ortec after midnight, so its contract can end during the shift. Use 1 or 2."
     }
     if ($maxGapDays -lt 0) {
         throw "Configuration field 'MaxGapDays' cannot be negative, but is [$maxGapDays]."
@@ -635,9 +697,6 @@ try {
         # window; beyond FutureDays it never is.
         Write-Warning "'MaxGapDays' ($maxGapDays) cannot exceed 'FutureDays' ($futureDays): only a gap whose next shift is in the import window can be bridged. Using $futureDays."
         $maxGapDays = $futureDays
-    }
-    if (-not [string]::IsNullOrWhiteSpace([string]$config.GracePeriodDays) -and [string]$config.GracePeriodDays -ne '0') {
-        Write-Warning "'GracePeriodDays' is no longer used and is ignored; 'MaxGapDays' ($maxGapDays) decides how long a gap between two shifts may be."
     }
 
     # Contract key: which attributes make two shifts part of the same
@@ -707,7 +766,7 @@ try {
     }
 
     $rawResponse = Invoke-OrtecWSRestMethod @splatParams
-    [xml]$response = $rawResponse
+    $response = ConvertTo-XmlDocument -Content $rawResponse
 
     # Extract employees from the response
     $actionMessage = "extracting employees from employee data"
@@ -768,7 +827,7 @@ try {
     }
 
     # Load contract state (the stability cache)
-    $actionMessage = "loading contract state from [$statePath]"
+    $actionMessage = "loading contract state"
 
     $state = if ($useCache) { Get-ContractState -Path $statePath } else { @{} }
 
@@ -783,6 +842,7 @@ try {
     # be able to abort before anything reaches the HelloID snapshot.
     $personObjects = [System.Collections.Generic.List[object]]::new()
     $exportedContracts = 0
+    $skippedWithoutFunction = 0
 
     # Contract groups of this import window per employee number, and the
     # name fields to build the person object with.
@@ -816,10 +876,15 @@ try {
             $positionCodes = @($item.PosEmpCode)
             $positionNames = @($item.PosEmpName)
 
+            # An employee without a function has a single empty position.
+            if ($config.ExcludeShiftsWithoutFunction -eq $true -and $positionIds.Count -eq 1 -and [string]::IsNullOrEmpty($positionIds[0])) {
+                $skippedWithoutFunction += $shiftsByRseId[$item.RseId].Count
+                continue
+            }
+
             foreach ($shift in $shiftsByRseId[$item.RseId]) {
                 # Converted once per shift instead of once per position.
-                $shiftDay   = ConvertTo-DateOnlyString -Value $shift.ShtFrom
-                $shiftUntil = ConvertTo-DateOnlyString -Value $shift.ShtUntil
+                $shiftDays = Get-ShiftDay -From $shift.ShtFrom -Until $shift.ShtUntil
 
                 for ($i = 0; $i -lt $positionIds.Count; $i++) {
                     $values = @{
@@ -844,7 +909,6 @@ try {
                             families    = $families
                             employments = [System.Collections.Generic.List[string]]::new()
                             days        = [System.Collections.Generic.List[string]]::new()
-                            maxShiftEnd = $shiftUntil
                         }
                     }
 
@@ -860,22 +924,25 @@ try {
                     if ($item.EmpCon -and -not $group.employments.Contains([string]$item.EmpCon)) {
                         $group.employments.Add([string]$item.EmpCon)
                     }
-                    if ($shiftDay -and -not $group.days.Contains($shiftDay)) {
-                        $group.days.Add($shiftDay)
-                    }
-                    if ($shiftUntil -and ($null -eq $group.maxShiftEnd -or $shiftUntil -gt $group.maxShiftEnd)) {
-                        $group.maxShiftEnd = $shiftUntil
+                    foreach ($day in $shiftDays) {
+                        if (-not $group.days.Contains($day)) { $group.days.Add($day) }
                     }
                 }
             }
         }
 
-        # Descriptor fields: a family is filled when the group saw exactly
-        # one value for it, which is always true for the key families.
+        # Descriptor fields: a family outside the key is filled when the
+        # group saw exactly one value for it. A key family is always
+        # filled: one code can have several ids or names, and then the
+        # first in a fixed order is used.
         foreach ($group in $contractGroups.Values) {
             $descriptor = [ordered]@{}
             foreach ($family in $keyFamilies.Keys) {
                 $seen = @($group.families[$family].Values)
+                if ($seen.Count -gt 1 -and $contractKeyFields -contains $family) {
+                    $firstKey = @($group.families[$family].Keys | Sort-Object)[0]
+                    $seen = @($group.families[$family][$firstKey])
+                }
                 foreach ($field in $keyFamilies[$family]) {
                     $descriptor[$field] = if ($seen.Count -eq 1) { $seen[0][$field] } else { $null }
                 }
@@ -888,59 +955,33 @@ try {
 
     # Fold this import window into the state and decide per group whether
     # it is emitted, and from which date (see Resolve-ContractTimeline).
-    # The state carries the last worked day and the start of its period;
-    # the descriptor fields are kept for the departments import.
+    # The state carries the last worked day and the start of its period.
+    # Without the cache it starts empty and is not saved.
     $actionMessage = "merging the import window into the contract state"
 
     $announcedContracts = 0
 
+    # Without state the real start of a running contract is unknown: a
+    # fixed date keeps the contract unchanged while the window slides.
+    $unknownStart = '2000-01-01'
+
     foreach ($empNum in @($groupsByPerson.Keys)) {
         foreach ($groupKey in @($groupsByPerson[$empNum].Keys)) {
             $group = $groupsByPerson[$empNum][$groupKey]
-
-            if (-not $useCache) {
-                # Stateless: the window alone decides. Shift days are
-                # yyyy-MM-dd strings, so a string sort is a date sort.
-                $group.startAt = @($group.days | Sort-Object)[0]
-                $group.endAt = $group.maxShiftEnd
-                $group.employment = (@($group.employments) | Sort-Object) -join ','
-                continue
-            }
 
             if (-not $state.ContainsKey($groupKey)) {
                 $state[$groupKey] = @{}
             }
             $entry = $state[$groupKey]
 
-            # State written before periods existed has a frozen startAt
-            # and the last import that saw the group. Read as the period
-            # it belongs to, so the upgrade does not move start dates.
-            if (-not $entry.ContainsKey('periodStart') -and -not [string]::IsNullOrWhiteSpace($entry.startAt)) {
-                $seeded = @($entry.lastSeen, $entry.lastShiftEnd) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object | Select-Object -First 1
-                if ($null -ne $seeded -and $seeded -lt $todayString) {
-                    $entry.lastWorked = [string]$seeded
-                    $entry.periodStart = [string]$entry.startAt
-                }
-            }
-            $entry.Remove('startAt')
-
             $timeline = Resolve-ContractTimeline -Days @($group.days) -LastWorked $entry.lastWorked -PeriodStart $entry.periodStart -Today $todayString -MaxGapDays $maxGapDays
 
             $entry.lastWorked  = $timeline.LastWorked
             $entry.periodStart = $timeline.PeriodStart
             $entry.lastSeen    = $todayString
-            if ([string]::IsNullOrWhiteSpace($entry.lastShiftEnd) -or $group.maxShiftEnd -gt $entry.lastShiftEnd) {
-                $entry.lastShiftEnd = $group.maxShiftEnd
-            }
-            foreach ($field in $group.descriptor.Keys) {
-                $entry[$field] = $group.descriptor[$field]
-            }
-            $entry.firstName = $personDetails[$empNum].firstName
-            $entry.lastName  = $personDetails[$empNum].lastName
-            $entry.prefix    = $personDetails[$empNum].prefix
 
             if ($timeline.Emit) {
-                $group.startAt = $timeline.StartAt
+                $group.startAt = if (-not $useCache -and $timeline.StartAt -le $todayString) { $unknownStart } else { $timeline.StartAt }
                 if ($timeline.StartAt -gt $todayString) { $announcedContracts++ }
             }
             else {
@@ -985,16 +1026,14 @@ try {
                 $contract[$field] = $group.descriptor[$field]
             }
             # From the state, not from the window: the union of the
-            # employment records seen within MaxGapDays. Stateless: the
-            # records of this window.
-            $contract.employment = if ($useCache) { $entry.employment } else { $group.employment }
+            # employment records seen within MaxGapDays.
+            $contract.employment = $entry.employment
             $contract.startAt = $group.startAt
-            # endAt stays empty while the group is emitted with state:
-            # HelloID treats a contract without an end date as active from
-            # startAt on, which is exactly the desired semantics. A concrete
-            # date here would slide with the window and cause churn.
-            # Stateless it is the last shift day in the window.
-            $contract.endAt = $group.endAt
+            # endAt stays empty: HelloID treats a contract without an end
+            # date as active from startAt on, which is exactly the desired
+            # semantics. A concrete date here would slide with the window
+            # and cause churn.
+            $contract.endAt = $null
 
             $contracts.Add([PSCustomObject]$contract)
         }
@@ -1036,31 +1075,20 @@ try {
     # the next real import.
     $writeFiles = $useCache -and $dryRun -ne $true
 
-    # Cache the raw response so departments.ps1 (which needs the same
-    # HelloIDShiftExport payload) can reuse it instead of calling Ortec
-    # again. Only after the shrink guard, so an aborted import leaves no
-    # response behind for the departments import. Written atomically;
-    # failures here must not fail the import.
-    $actionMessage = "caching raw OrtecWS response"
+    # departments.ps1 needs the same Ortec export: leave it the departments
+    # instead of having it call Ortec again. Only after the shrink guard,
+    # so an aborted import leaves nothing behind. Failures here must not
+    # fail the import.
+    $actionMessage = "saving department cache"
 
     if ($writeFiles) {
         try {
-            # Payload first, metadata second: the metadata file is what
-            # marks the cache as usable, so it must never point at a
-            # payload that has not been written yet.
-            $tempResponsePath = "$responseCachePath.tmp"
-            ([string]$rawResponse) | Set-Content -Path $tempResponsePath -Encoding UTF8
-            Move-Item -Path $tempResponsePath -Destination $responseCachePath -Force
-
-            $meta = [ordered]@{
-                fetchedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            }
-            $tempMetaPath = "$responseMetaPath.tmp"
-            ($meta | ConvertTo-Json -Depth 3) | Set-Content -Path $tempMetaPath -Encoding UTF8
-            Move-Item -Path $tempMetaPath -Destination $responseMetaPath -Force
+            $departmentsByCode = (Get-DepartmentCache -Path $departmentCachePath).Departments
+            Update-DepartmentList -Departments $departmentsByCode -Shifts $shifts -Today $today -RetentionDays $retentionDays
+            Save-CacheFile -Path $departmentCachePath -Content (ConvertTo-DepartmentCacheJson -Departments $departmentsByCode)
         }
         catch {
-            Write-Warning "Could not write response cache to [$responseCachePath]: $($_.Exception.Message)"
+            Write-Warning "Could not write the department cache to [$departmentCachePath]: $($_.Exception.Message)"
         }
     }
 
@@ -1070,26 +1098,30 @@ try {
         Write-Output ($personObject | ConvertTo-Json -Depth 20)
     }
 
-    # Prune state entries that have not been seen within the retention
-    # window. The departments import reads the entries kept until then.
+    # Prune state entries: a shift longer ago than MaxGapDays no longer
+    # matters for a contract.
     $actionMessage = "pruning contract state"
 
-    $pruneBefore = $today.AddDays(-$retentionDays).ToString('yyyy-MM-dd')
+    $pruneBefore = $today.AddDays(-[math]::Max(14, $maxGapDays)).ToString('yyyy-MM-dd')
     foreach ($key in @($state.Keys)) {
         if ($state[$key].lastSeen -lt $pruneBefore) {
             $state.Remove($key)
         }
     }
 
-    $actionMessage = "saving contract state to [$statePath]"
+    $actionMessage = "saving contract state"
 
     if ($writeFiles) {
         Save-ContractState -State $state -Path $statePath
     }
     elseif ($useCache) {
-        Write-Information "Preview: the contract state and the response cache are not saved"
+        Write-Information "Preview: the cache files are not saved"
     }
 
+    if ($skippedWithoutFunction -gt 0) {
+        Write-Information "Skipped [$skippedWithoutFunction] shifts of employees without a function"
+    }
+    Write-Information "Skipped [$($groupsByPerson.Count - $personObjects.Count)] persons without contracts"
     Write-Information "Exported [$($personObjects.Count)] unique persons with [$exportedContracts] contracts ([$announcedContracts] starting at a later shift)"
 }
 catch {
@@ -1099,11 +1131,11 @@ catch {
         $($ex.Exception.GetType().FullName -eq 'System.Net.WebException')) {
         $errorObj = Resolve-OrtecWSError -ErrorObject $ex
 
-        $auditMessage = "Error $($actionMessage). Error: $($errorObj.FriendlyMessage)"
+        $auditMessage = "Failed to import persons while $($actionMessage). Error: $($errorObj.FriendlyMessage)"
         $warningMessage = "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($errorObj.ErrorDetails)"
     }
     else {
-        $auditMessage = "Error $($actionMessage). Error: $($ex.Exception.Message)"
+        $auditMessage = "Failed to import persons while $($actionMessage). Error: $($ex.Exception.Message)"
         $warningMessage = "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($ex.Exception.Message)"
     }
 
