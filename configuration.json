@@ -1,83 +1,174 @@
 [
-  {
-    "key": "BaseUrl",
-    "type": "input",
-    "defaultValue": "",
-    "templateOptions": {
-      "label": "Base URL",
-      "description": "The base URL of the OrtecWS API (e.g., : https://t4e-weu-soapsvc1-p.ortec-hosting.com).",
-      "required": true
+    {
+        "key": "BaseUrl",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "label": "Base URL",
+            "description": "The base URL of the OrtecWS API (e.g., : https://t4e-weu-soapsvc1-p.ortec-hosting.com).",
+            "required": true
+        }
+    },
+    {
+        "key": "ServerName",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "label": "Server Name",
+            "description": "The name of the Ortec server used in the SOAP endpoint path (e.g., : T4E_WEU_OWS_P).",
+            "required": true
+        }
+    },
+    {
+        "key": "Apikey",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "type": "password",
+            "label": "API Key",
+            "description": "The pre-shared key (PSK) used to authenticate SOAP requests to the OrtecWS API.",
+            "required": true
+        }
+    },
+    {
+        "key": "ApiUsername",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "label": "API Username",
+            "description": "Optional. The username used for authenticating with the OrtecWS API (e.g., : ORTEC-HOSTING\\T4E_WEU_OWS_WebS01_P).",
+            "required": false
+        }
+    },
+    {
+        "key": "ApiPassword",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "type": "password",
+            "label": "API Password",
+            "description": "Optional. The password associated with the API username.",
+            "required": false
+        }
+    },
+    {
+        "key": "RequestTimeoutSeconds",
+        "type": "input",
+        "defaultValue": "300",
+        "templateOptions": {
+            "label": "Request Timeout (seconds)",
+            "description": "Maximum time to wait for a response from the OrtecWS API before the call is considered failed. Prevents a hanging request from blocking the import indefinitely.",
+            "required": false
+        }
+    },
+    {
+        "key": "MaxRetries",
+        "type": "input",
+        "defaultValue": "2",
+        "templateOptions": {
+            "label": "Max Retries",
+            "description": "Number of extra attempts for a failed OrtecWS call, with an exponential delay between attempts (2, 4, 8 seconds). Covers a single dropped connection or timeout without failing the whole import. Set to 0 to disable retries.",
+            "required": false
+        }
+    },
+    {
+        "key": "HistoricalDays",
+        "type": "input",
+        "defaultValue": "2",
+        "templateOptions": {
+            "label": "Historical Days",
+            "description": "The number of days in the past from which to import shift data. The maximum allowed by the API is 2 days. At least 2 when 'Use cache' is off, otherwise a normal weekend is not bridged. With the cache on, use at least 1: Ortec selects shifts on their start, so with 0 a night shift is missing after midnight.",
+            "required": true
+        }
+    },
+    {
+        "key": "FutureDays",
+        "type": "input",
+        "defaultValue": "7",
+        "templateOptions": {
+            "label": "Future Days",
+            "description": "The number of days in the future for which to import shift data. The maximum allowed by the API is 7 days. Contact Ortec if a larger window is required.",
+            "required": true
+        }
+    },
+    {
+        "key": "MaxGapDays",
+        "type": "input",
+        "defaultValue": "7",
+        "templateOptions": {
+            "label": "Max Gap Days",
+            "description": "The number of days without a shift that still count as one uninterrupted period on a department and function. Within a period the contract stays active, also on days without a shift. A longer gap ends the period: the contract becomes inactive from the first import after the last shift (its start date moves to the next planned shift), or is removed when no next shift is planned in the import window. Only a gap whose next shift is already in the import window can be bridged, so the value is capped at Future Days. When 'Use cache' is off, the last shift must be in the window as well, so at most the Historical Days before today are bridged. Lower values follow the roster more precisely but give more mutations; 0 makes every day without a shift end the period.",
+            "required": false
+        }
+    },
+    {
+        "key": "ContractKeyFields",
+        "type": "input",
+        "defaultValue": "dptCode,functionCode",
+        "templateOptions": {
+            "label": "Contract Key Fields",
+            "description": "Comma-separated attributes that make shifts one contract: dptCode (department), functionCode (function), dptCcrCode (cost centre), prntDptCode (parent department). Each brings its id and name along. Attributes outside the key are only filled when they have a single value within the contract, and left empty otherwise. Changing this setting gives every contract a new external id, so HelloID replaces all contracts once.",
+            "required": false
+        }
+    },
+    {
+        "key": "ExcludeShiftsWithoutFunction",
+        "type": "checkbox",
+        "defaultValue": false,
+        "templateOptions": {
+            "label": "Exclude shifts without function",
+            "description": "Skip the shifts of employees without a function (position). When off, these shifts give a contract with empty function fields.",
+            "required": false
+        }
+    },
+    {
+        "key": "UseCache",
+        "type": "checkbox",
+        "defaultValue": false,
+        "templateOptions": {
+            "label": "Use cache",
+            "description": "Keep contract start dates stable between imports by storing data in a folder on the HelloID agent server. The settings below are only used when this is on. When off, a running contract gets the fixed start date 2000-01-01.",
+            "required": false
+        }
+    },
+    {
+        "key": "CachePath",
+        "type": "input",
+        "defaultValue": "",
+        "templateOptions": {
+            "label": "Cache - Path",
+            "description": "Required when 'Use cache' is on. Folder on the HelloID agent server, for example C:\\HelloID\\OrtecCache\\Production. Every source system needs its own folder. The folder is created when it does not exist. The agent service account needs read and write access.",
+            "required": false
+        }
+    },
+    {
+        "key": "ResponseCacheHours",
+        "type": "input",
+        "defaultValue": "10",
+        "templateOptions": {
+            "label": "Cache - Reuse departments (hours)",
+            "description": "The departments import reuses the departments saved by the persons import when they are at most this many hours old, instead of calling Ortec again. Both imports run at the same time, so it may see the previous import. With an import every 8 hours the default of 10 covers one full cycle. Set to 0 to always call Ortec.",
+            "required": false
+        }
+    },
+    {
+        "key": "RetentionDays",
+        "type": "input",
+        "defaultValue": "90",
+        "templateOptions": {
+            "label": "Cache - Keep departments (days)",
+            "description": "The number of days a department stays in the departments import after its last shift in the import window.",
+            "required": false
+        }
+    },
+    {
+        "key": "MaxShrinkPercentage",
+        "type": "input",
+        "defaultValue": "50",
+        "templateOptions": {
+            "label": "Cache - Max shrink percentage",
+            "description": "Aborts the persons import when the number of persons drops more than this percentage compared to the previous successful import, for example after a partial OrtecWS response. An extra check next to the source system thresholds in HelloID. Raise the value for one import when a large drop is expected. Set to 0 to disable the check.",
+            "required": false
+        }
     }
-  },
-  {
-    "key": "ServerName",
-    "type": "input",
-    "defaultValue": "",
-    "templateOptions": {
-      "label": "Server Name",
-      "description": "The name of the Ortec server used in the SOAP endpoint path (e.g., : T4E_WEU_OWS_P).",
-      "required": true
-    }
-  },
-  {
-    "key": "Apikey",
-    "type": "input",
-    "defaultValue": "",
-    "templateOptions": {
-      "type": "password",
-      "label": "API Key",
-      "description": "The pre-shared key (PSK) used to authenticate SOAP requests to the OrtecWS API.",
-      "required": true
-    }
-  },
-  {
-    "key": "ApiUsername",
-    "type": "input",
-    "defaultValue": "",
-    "templateOptions": {
-      "label": "API Username",
-      "description": "Optional. The username used for authenticating with the OrtecWS API (e.g., : ORTEC-HOSTING\\T4E_WEU_OWS_WebS01_P).",
-      "required": false
-    }
-  },
-  {
-    "key": "ApiPassword",
-    "type": "input",
-    "defaultValue": "",
-    "templateOptions": {
-      "type": "password",
-      "label": "API Password",
-      "description": "Optional. The password associated with the API username.",
-      "required": false
-    }
-  },
-  {
-    "key": "HistoricalDays",
-    "type": "input",
-    "defaultValue": "2",
-    "templateOptions": {
-      "label": "Historical Days",
-      "description": "The number of days in the past from which to import shift data. The maximum allowed by the API is 2 days. Contact Ortec if a larger window is required.",
-      "required": true
-    }
-  },
-  {
-    "key": "FutureDays",
-    "type": "input",
-    "defaultValue": "7",
-    "templateOptions": {
-      "label": "Future Days",
-      "description": "The number of days in the future for which to import shift data. The maximum allowed by the API is 7 days. Contact Ortec if a larger window is required.",
-      "required": true
-    }
-  },
-  {
-    "key": "ExcludeShiftsWithoutFunction",
-    "type": "checkbox",
-    "defaultValue": false,
-    "templateOptions": {
-      "label": "Exclude shifts without function",
-      "required": false
-    }
-  }
 ]
